@@ -40,22 +40,22 @@ def _integer(value, what, low, high):
 def _instruction(raw):
     if not isinstance(raw, dict):
         raise ValueError("instructions must be mappings")
-    op = raw.get("op").lower() if isinstance(raw.get("op"), str) else raw.get("op")
+    op = raw.get("op")
     if not isinstance(op, str) or op not in OPS:
         raise ValueError("unknown opcode")
     if set(raw) != FIELDS[op]:
         raise ValueError("instruction fields are wrong for %s" % op)
     insn = {"op": op}
     if op != "exit":
-        insn["reg"] = _integer(raw["reg"], "register", 0, MAX_REG + 1)
+        insn["reg"] = _integer(raw["reg"], "register", 0, MAX_REG)
     if op in ("mov", "add"):
         insn["imm"] = _integer(raw["imm"], "immediate", 0, MAX_IMM)
     elif op in ("jeq", "jgt"):
         insn["imm"] = _integer(raw["imm"], "immediate", 0, MAX_IMM)
-        insn["jump"] = _integer(raw["jump"], "jump", 0, MAX_INSNS)
+        insn["jump"] = _integer(raw["jump"], "jump", 1, MAX_INSNS)
     elif op == "ldx":
         insn["off"] = _integer(raw["off"], "packet offset", 0, MAX_PACKET)
-        if raw["size"] not in (1, 2, 4, 8) or not isinstance(raw["size"], int) or isinstance(raw["size"], bool):
+        if isinstance(raw["size"], bool) or raw["size"] not in (1, 2, 4):
             raise ValueError("load size must be one, two or four bytes")
         insn["size"] = raw["size"]
     return insn
@@ -78,14 +78,23 @@ def verify_program(instructions):
         raise ValueError("program is too long")
     insns = parse_program(instructions)
     exits = [index for index, insn in enumerate(insns) if insn["op"] == "exit"]
-    if not exits:
+    if len(exits) != 1:
         raise ValueError("a program needs exactly one exit")
     last = len(insns) - 1
+    if exits[0] != last:
+        raise ValueError("the exit instruction must be last")
+    for index, insn in enumerate(insns):
+        if insn["op"] in ("jeq", "jgt"):
+            target = index + insn["jump"]
+            if target > last:
+                raise ValueError("jump target falls outside the program")
     offsets = []
     for index, insn in enumerate(insns):
         if insn["op"] == "ldx":
             offsets.append(insn["off"])
-    if not any(insn["op"] in ("mov", "ldx") and insn["reg"] == 0 for insn in insns):
+    if any(later < earlier for earlier, later in zip(offsets, offsets[1:])):
+        raise ValueError("packet load offsets must not decrease")
+    if not any(insn["op"] in ("mov", "add", "ldx") and insn["reg"] == 0 for insn in insns[:-1]):
         raise ValueError("r0 must be set before exit")
     return {"program": insns, "stage": "verified", "exits": len(exits)}
 
@@ -132,10 +141,12 @@ def execute(program, packet):
             regs[insn["reg"]] = insn["imm"]
             pc += 1
         elif op == "add":
-            regs[insn["reg"]] = regs[insn["reg"]] + insn["imm"]
+            regs[insn["reg"]] = (regs[insn["reg"]] + insn["imm"]) & MAX_IMM
             pc += 1
         elif op == "ldx":
             end = insn["off"] + insn["size"]
+            if end > len(data):
+                raise ValueError("packet read is out of bounds")
             regs[insn["reg"]] = int.from_bytes(data[insn["off"]:end], "big")
             pc += 1
         elif op == "jeq":
@@ -179,7 +190,7 @@ def advance_run(session, stage, payload=None):
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
+    if target != current + 1:
         raise ValueError("run stages advance one step at a time")
     state = copy.deepcopy(session)
     if payload is not None:
@@ -193,11 +204,9 @@ def advance_run(session, stage, payload=None):
     elif stage == "executed":
         state["result"] = execute(state["verified"], state["packet"])
     else:
-        if state["result"] is None:
-            raise ValueError("the program must be executed first")
         state["summary"] = {
             "verdict": state["result"]["verdict"],
-            "name": state["result"]["name"],
+            "name": verdict_name(state["result"]["verdict"]),
             "steps": state["result"]["steps"],
             "length": state["result"]["length"],
             "verified": True,
